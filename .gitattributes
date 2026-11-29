@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# ZCode 工作流定义保持 LF：宿主逐字解析文件头的参数块，CRLF 检出时最后一行的回车符会留在默认值里
+*.dwf.ts text eol=lf
