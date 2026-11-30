@@ -33,7 +33,8 @@ args:
  * - 默认无人值守（unattended=true）：确认需求、确认方案、确认合并、确认发版四个节点自动同意，
  *   一路做到发版；遇到需要人工补救的环节（有未提交的改动、网络不通、检查没过等）不擅自处理，
  *   就地停止，并在报告里写明停在哪、为什么。unattended=false 时这些节点恢复为停下来等用户。
- * - git 的 fetch、pull、push 先走 HTTPS，不通时自动改走 SSH 443 再试一次。
+ * - git 的 fetch、pull、push 先走 HTTPS，不通时自动改走 SSH 443 再试一次；HTTPS 低速挂住时
+ *   30 秒内判失败，不会等到超时，网络卡住也不会让整个运行出错。
  * - 配置了开工自检脚本的仓库（GitBoard：scripts/issue-flow.sh preflight）先自检，不通过就停。
  * - 四个仓库的协作规则不同，全部写在下面的 PROFILES 里。
  * ========================================================================== */
@@ -664,8 +665,24 @@ if (profile.preflight === true) {
 }
 
 /**
+ * 跑一条 git 命令。进程没有正常结束（启动失败、超时）时 world.run 会拒绝而不是返回退出码，
+ * 这里把它变成一个退出码为 -1 的结果：调用方照常按 exitCode 判断，流程不会因为一次网络卡住而出错。
+ */
+async function gitRun(args: string[], opts?: { timeoutMs?: number }): Promise<WorldRunResult> {
+  try {
+    return await world.run("git", args, opts);
+  } catch (error) {
+    return { exitCode: -1, stdout: "", stderr: `git 进程没有正常结束：${String(error)}` };
+  }
+}
+
+/** HTTPS 的首次尝试最多等这么久：它的典型故障是低速挂住，而不是立刻失败。 */
+const HTTPS_FIRST_TRY_MS = 120_000;
+
+/**
  * git 的网络命令：先按仓库默认的 HTTPS 走，失败时改走 SSH 443 再试一次。
- * 本机到 github.com 的 HTTPS 时通时断，SSH 443 稳定；两次都不通才把最后一次的结果交回调用方。
+ * 本机到 github.com 的 HTTPS 时通时断，而且断的时候多半是低速挂住——所以首次尝试带低速超时
+ * （低速 30 秒即判失败）并限定时长，尽快改走稳定的 SSH 443；两次都不通才把最后一次的结果交回调用方。
  * 回退时 fetch 把远端分支写到 refs/remotes/origin 下，后面的检查读到的仍是 origin/main。
  */
 async function gitNet(kind: "fetch" | "pull" | "push", ref?: string, opts?: { timeoutMs?: number }): Promise<WorldRunResult> {
@@ -673,7 +690,10 @@ async function gitNet(kind: "fetch" | "pull" | "push", ref?: string, opts?: { ti
     kind === "fetch" ? ["fetch", "origin", ...(ref === undefined ? [] : [ref])]
     : kind === "pull" ? ["pull", "--ff-only", "origin", ref ?? "main"]
     : ["push", ...(ref === undefined ? [] : ["-u", "origin", ref])];
-  const first = await world.run("git", ["-C", dir, ...viaHttps], opts);
+  const first = await gitRun(["-C", dir, "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30", ...viaHttps], {
+    ...opts,
+    timeoutMs: HTTPS_FIRST_TRY_MS,
+  });
   if (first.exitCode === 0) return first;
 
   // push 没给分支名时推的是当前分支，回退地址里要写明分支，先取当前分支名。
@@ -692,7 +712,7 @@ async function gitNet(kind: "fetch" | "pull" | "push", ref?: string, opts?: { ti
         ? ["-c", "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=20", "pull", "--ff-only", sshUrl, target ?? "main"]
         : ["-c", "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=20", "push", sshUrl, `HEAD:refs/heads/${target ?? ""}`];
   log(`git ${kind} 走 HTTPS 失败（退出码 ${first.exitCode}），改走 SSH 443 再试一次。`);
-  const second = await world.run("git", ["-C", dir, ...viaSsh], opts);
+  const second = await gitRun(["-C", dir, ...viaSsh], opts);
   if (second.exitCode === 0) incidents.push(`git ${kind} 走 HTTPS 失败（退出码 ${first.exitCode}），已改走 SSH 443 完成`);
   return second;
 }
