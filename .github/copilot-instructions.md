@@ -5,8 +5,8 @@
 
 核心规则摘要：
 
-1. 任何修改跑全量回归：`npm run test:corpus`（33/33）→ `npm test`（322/322）→
-   `npm run test:regression`（11/11）→ `npm run test:e2e`。
+1. 任何修改跑全量回归：`npm run test:corpus`（35/35）→ `npm test`（576/576）→
+   `npm run test:regression`（15/15）→ `npm run test:e2e`。
 2. 提交信息：中文 Conventional Commits，如 `fix(parser): 描述`。
 3. 改 `src/parser.ts` / `src/treeView.ts` 前必读 `.ai/parser-playbook.md`。
 4. 死代码与无效配置一律删除，不做兼容性补接线。
