@@ -1,7 +1,8 @@
 /* zcode-workflow
 description: 从一个 Issue 或一段需求出发，走完需求确认、测试用例与技术方案、开发、代码评审、测试与回归、文档、PR、合并、打包发布和复盘的完整开发流程
 whenToUse: 需要对 GitBoard、MarkdownEditor、plsql-outline 或 SQLAdmin
-  之一做一次完整的开发交付（Issue → 发布）时；可用 stopAfter 只跑到指定环节，例如先跑到“方案”做评审
+  之一做一次完整的开发交付（Issue → 发布）时；可用 stopAfter 只跑到指定环节，例如先跑到“方案”做评审；
+  默认无人值守一路做到发版，需要停下来等用户拍板时传 unattended=false
 args:
   issue:
     type: string
@@ -15,6 +16,10 @@ args:
     type: string
     description: 跑到哪个环节为止：需求、方案、开发、PR、合并、发版
     default: 发版
+  unattended:
+    type: boolean
+    description: 无人值守（默认开）。确认需求、方案、合并、发版时自动同意，需要人工补救的环节就地停止并汇报；设为 false 时这些节点恢复为停下来等待
+    default: true
 */
 /* ==========================================================================
  * 扩展开发生命周期工作流
@@ -25,7 +30,12 @@ args:
  * 设计要点：
  * - 测试是否通过一律由命令的退出码决定，不采信任何人的口头汇报。
  * - 每个阶段换新的子代理：写方案的人和审方案的人不是同一个，评审发现的问题逐条独立复核。
- * - 需要用户拍板的节点会停下来等待：确认需求、确认方案、确认合并、确认发版。
+ * - 默认无人值守（unattended=true）：确认需求、确认方案、确认合并、确认发版四个节点自动同意，
+ *   一路做到发版；遇到需要人工补救的环节（有未提交的改动、网络不通、检查没过等）不擅自处理，
+ *   就地停止，并在报告里写明停在哪、为什么。unattended=false 时这些节点恢复为停下来等用户。
+ * - git 的 fetch、pull、push 先走 HTTPS，不通时自动改走 SSH 443 再试一次；HTTPS 低速挂住时
+ *   30 秒内判失败，不会等到超时，网络卡住也不会让整个运行出错。
+ * - 配置了开工自检脚本的仓库（GitBoard：scripts/issue-flow.sh preflight）先自检，不通过就停。
  * - 四个仓库的协作规则不同，全部写在下面的 PROFILES 里。
  * ========================================================================== */
 
@@ -60,6 +70,8 @@ interface RepoProfile {
   releaseConvention: string;
   /** 这个仓库对长期记忆的约定，复盘时告诉主持人。 */
   memoryConvention: string;
+  /** 开工前是否先跑仓库自带的 scripts/issue-flow.sh preflight；不通过就停止，不进入后面的环节。 */
+  preflight?: boolean;
 }
 
 const PROFILES: Record<string, RepoProfile> = {
@@ -68,6 +80,8 @@ const PROFILES: Record<string, RepoProfile> = {
     localDir: "D:/01_WorkSpace/01_Project/09_GitGraph",
     extensionId: "EmonZhang3438.gitboard",
     ruleFiles: ["AGENTS.md", "docs/issue-workflow.md"],
+    // AGENTS.md 规定无人值守开工前必须先跑自检：GitHub 连通性、gh 登录、安全门禁模式、工作区、残留进程等
+    preflight: true,
     fastScripts: ["typecheck"],
     unitScripts: ["test"],
     strongScripts: ["typecheck", "test"],
@@ -383,6 +397,12 @@ interface Remedy {
   note: string;
 }
 
+// 无人值守模式下，需要用户参与的节点不再停下来等，而是直接取下面的结果。
+/** 确认节点的自动结果：同意继续，没有修改意见。 */
+const AUTO_APPROVED: GateDecision = { approved: true, feedback: "" };
+/** 补救节点的自动结果：不擅自处理，就地停止，由报告写明停在哪、为什么。 */
+const AUTO_STOPPED: Remedy = { proceed: false, note: "无人值守模式，这一步需要人工处理，没有擅自继续。" };
+
 interface PrInfo {
   number: number;
   /** MERGEABLE、CONFLICTING 或 UNKNOWN。 */
@@ -511,6 +531,8 @@ let branch = "";
 let prUrl = "";
 let releaseTag = "";
 let stoppedAt = "";
+/** 运行模式说明，写进报告：无人值守还是交互。 */
+let runMode = "";
 
 artifact.table("stages", {
   title: "各阶段进度",
@@ -559,6 +581,7 @@ function buildReportMarkdown(): string {
     `- 分支：${branch === "" ? "（无）" : branch}`,
     `- PR：${prUrl === "" ? "（无）" : prUrl}`,
     `- 发布版本：${releaseTag === "" ? "（无）" : releaseTag}`,
+    `- 运行模式：${runMode === "" ? "（未确定）" : runMode}`,
     `- 停在：${stoppedAt}`,
     "",
     "## 起了决定作用的检查",
@@ -602,7 +625,14 @@ async function finish(reason: string): Promise<FinalReport> {
 
 const repoKey = String(args.repo ?? "").trim();
 const issueInput = String(args.issue ?? "").trim();
-const stopAfter = String(args.stopAfter ?? "发版");
+// 参数值一律 trim：宿主解析头部元数据块时，最后一行的回车符可能留在默认值里（Windows 检出为 CRLF 时）。
+const stopAfter = String(args.stopAfter ?? "发版").trim();
+// 默认无人值守：只有显式传 false 才在拍板节点停下来等用户。
+const unattended = String(args.unattended ?? "true").trim().toLowerCase() !== "false";
+runMode = unattended
+  ? "无人值守：确认需求、方案、合并、发版时自动同意；需要人工补救的环节就地停止并汇报"
+  : "交互：确认需求、方案、合并、发版时停下来等待用户";
+log(unattended ? "无人值守模式：拍板节点自动同意，需要人工补救的环节会就地停止并汇报。" : "交互模式：拍板节点会停下来等待。");
 
 if (!PROFILES[repoKey]) {
   return await finish(`没有名为“${repoKey}”的仓库配置。可选：${Object.keys(PROFILES).join("、")}。`);
@@ -620,6 +650,72 @@ const ghRepo = profile.githubRepo;
 const rules = profile.ruleFiles.map((file) => `${dir}/${file}`).join("、");
 const fastChecks = [...profile.fastScripts, ...profile.unitScripts];
 const PR_FIELDS = "number,mergeable,mergeStateStatus,headRefOid,state,body,url";
+
+/* ---------- 开工自检 ---------- */
+
+if (profile.preflight === true) {
+  phase("开工自检");
+  setStage("开工自检", "进行中", "");
+  const checked = await issueFlow(dir, ["preflight"], 300_000);
+  if (checked.exitCode !== 0) {
+    return await finish(`开工自检没有通过（scripts/issue-flow.sh preflight），没有开始任何改动：\n\n${tailOf(checked, 6000)}`);
+  }
+  setStage("开工自检", "已完成", "scripts/issue-flow.sh preflight 通过");
+  verified.push("scripts/issue-flow.sh preflight 通过：开工前检查了 GitHub 连通性、登录、安全门禁模式、工作区与残留进程");
+}
+
+/**
+ * 跑一条 git 命令。进程没有正常结束（启动失败、超时）时 world.run 会拒绝而不是返回退出码，
+ * 这里把它变成一个退出码为 -1 的结果：调用方照常按 exitCode 判断，流程不会因为一次网络卡住而出错。
+ */
+async function gitRun(args: string[], opts?: { timeoutMs?: number }): Promise<WorldRunResult> {
+  try {
+    return await world.run("git", args, opts);
+  } catch (error) {
+    return { exitCode: -1, stdout: "", stderr: `git 进程没有正常结束：${String(error)}` };
+  }
+}
+
+/** HTTPS 的首次尝试最多等这么久：它的典型故障是低速挂住，而不是立刻失败。 */
+const HTTPS_FIRST_TRY_MS = 120_000;
+
+/**
+ * git 的网络命令：先按仓库默认的 HTTPS 走，失败时改走 SSH 443 再试一次。
+ * 本机到 github.com 的 HTTPS 时通时断，而且断的时候多半是低速挂住——所以首次尝试带低速超时
+ * （低速 30 秒即判失败）并限定时长，尽快改走稳定的 SSH 443；两次都不通才把最后一次的结果交回调用方。
+ * 回退时 fetch 把远端分支写到 refs/remotes/origin 下，后面的检查读到的仍是 origin/main。
+ */
+async function gitNet(kind: "fetch" | "pull" | "push", ref?: string, opts?: { timeoutMs?: number }): Promise<WorldRunResult> {
+  const viaHttps =
+    kind === "fetch" ? ["fetch", "origin", ...(ref === undefined ? [] : [ref])]
+    : kind === "pull" ? ["pull", "--ff-only", "origin", ref ?? "main"]
+    : ["push", ...(ref === undefined ? [] : ["-u", "origin", ref])];
+  const first = await gitRun(["-C", dir, "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30", ...viaHttps], {
+    ...opts,
+    timeoutMs: HTTPS_FIRST_TRY_MS,
+  });
+  if (first.exitCode === 0) return first;
+
+  // push 没给分支名时推的是当前分支，回退地址里要写明分支，先取当前分支名。
+  let target = ref;
+  if (kind === "push" && target === undefined) {
+    const head = await world.run("git", ["-C", dir, "rev-parse", "--abbrev-ref", "HEAD"]);
+    if (head.exitCode !== 0 || head.stdout.trim() === "HEAD") return first;
+    target = head.stdout.trim();
+  }
+  const sshUrl = `ssh://git@ssh.github.com:443/${ghRepo}.git`;
+  // BatchMode：密钥不可用时立刻失败，而不是停下来等口令直到超时。
+  const viaSsh =
+    kind === "fetch"
+      ? ["-c", "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=20", "fetch", sshUrl, target === undefined ? "+refs/heads/*:refs/remotes/origin/*" : `+refs/heads/${target}:refs/remotes/origin/${target}`]
+      : kind === "pull"
+        ? ["-c", "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=20", "pull", "--ff-only", sshUrl, target ?? "main"]
+        : ["-c", "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=20", "push", sshUrl, `HEAD:refs/heads/${target ?? ""}`];
+  log(`git ${kind} 走 HTTPS 失败（退出码 ${first.exitCode}），改走 SSH 443 再试一次。`);
+  const second = await gitRun(["-C", dir, ...viaSsh], opts);
+  if (second.exitCode === 0) incidents.push(`git ${kind} 走 HTTPS 失败（退出码 ${first.exitCode}），已改走 SSH 443 完成`);
+  return second;
+}
 
 /* ==========================================================================
  * 1. 读取或创建需求 Issue
@@ -685,7 +781,7 @@ if (dirty.exitCode !== 0) {
 }
 const dirtyLines = dirty.stdout.split("\n").filter((line) => line.trim().length > 0);
 if (dirtyLines.length > 0) {
-  const remedy = await hole<Remedy>(
+  let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>(
     "未提交的改动怎么处理",
     `本地仓库 ${dir} 有 ${dirtyLines.length} 个未提交的改动。流程不会自动暂存或丢弃它们。\n\n${dirtyLines.slice(0, 40).join("\n")}`,
   );
@@ -695,9 +791,9 @@ if (dirtyLines.length > 0) {
   incidents.push(`本地仓库有 ${dirtyLines.length} 个未提交的改动：${remedy.note}`);
 }
 
-const fetched = await world.run("git", ["-C", dir, "fetch", "origin"]);
+const fetched = await gitNet("fetch");
 if (fetched.exitCode !== 0) {
-  const remedy = await hole<Remedy>("拉取最新代码失败怎么办", `在 ${dir} 执行 git fetch origin 失败：\n${tailOf(fetched, 1500)}`);
+  let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("拉取最新代码失败怎么办", `在 ${dir} 执行 git fetch origin 失败：\n${tailOf(fetched, 1500)}`);
   if (!remedy.proceed) {
     return await finish(`拉取最新代码失败，已按要求停止：${remedy.note}`);
   }
@@ -707,7 +803,7 @@ if (fetched.exitCode !== 0) {
 const counts = await world.run("git", ["-C", dir, "rev-list", "--left-right", "--count", "main...origin/main"]);
 const divergence = parseAheadBehind(counts.stdout);
 if (divergence.ahead > 0) {
-  const remedy = await hole<Remedy>(
+  let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>(
     "本地 main 领先远端怎么办",
     `本地 main 比 origin/main 多 ${divergence.ahead} 个提交（远端比本地多 ${divergence.behind} 个）。从这里切分支会把未推送的提交一起带出去，流程不会自行决定怎么处理。`,
   );
@@ -728,7 +824,7 @@ if (profile.gitFlow === "issue-flow") {
   if (toMain.exitCode !== 0) {
     branchError = tailOf(toMain, 600);
   } else {
-    const synced = await world.run("git", ["-C", dir, "pull", "--ff-only", "origin", "main"]);
+    const synced = await gitNet("pull", "main");
     if (synced.exitCode !== 0) {
       branchError = tailOf(synced, 600);
     } else {
@@ -740,7 +836,7 @@ if (profile.gitFlow === "issue-flow") {
 
 const currentBranch = (await world.run("git", ["-C", dir, "branch", "--show-current"])).stdout.trim();
 if (branchError !== "" || currentBranch !== branch) {
-  const remedy = await hole<Remedy>(
+  let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>(
     "创建分支失败怎么办",
     `在 ${dir} 创建分支 ${branch} 没有成功，当前分支是“${currentBranch}”。命令输出：\n${branchError === "" ? "（无）" : branchError}`,
   );
@@ -770,7 +866,7 @@ for (const script of fastChecks) {
   }
 }
 if (baselineFailures.length > 0) {
-  const remedy = await hole<Remedy>("改动前的基线就没有通过怎么办", `还没改代码，这些检查就没有通过：\n\n${baselineFailures.join("\n\n")}`);
+  let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("改动前的基线就没有通过怎么办", `还没改代码，这些检查就没有通过：\n\n${baselineFailures.join("\n\n")}`);
   if (!remedy.proceed) {
     return await finish(`改动前的基线就没有通过，已按要求停止：${remedy.note}`);
   }
@@ -793,7 +889,7 @@ const requirement = await analyst.ask<RequirementDoc>(
   `仓库目录：${dir}。开工前先读这些协作规则：${rules}。全部用简体中文回答。\n\n请理解 Issue #${issueNumber} 的需求并给出需求说明。\n\n标题：${issueTitle}\n\n正文：${issueBody}\n\n要求：验收标准必须逐条可验证；把 Issue 里没说清、需要用户决定的问题放进 openQuestions，不要替用户做决定。`,
 );
 
-const requirementGate = await hole<GateDecision>(
+let requirementGate: GateDecision = AUTO_APPROVED; if (!unattended) requirementGate = await hole<GateDecision>(
   "确认需求",
   `请用户确认 Issue #${issueNumber} 的需求：\n${JSON.stringify(requirement)}`,
 );
@@ -883,7 +979,7 @@ const techDesignWork = future(async () => {
 // 汇合：确认节点需要同时看到测试用例和技术方案。
 const [testCases, techPlan] = await Promise.all([testDesignWork, techDesignWork]);
 
-const designGate = await hole<GateDecision>(
+let designGate: GateDecision = AUTO_APPROVED; if (!unattended) designGate = await hole<GateDecision>(
   "确认测试用例和技术方案",
   `请用户确认 Issue #${issueNumber} 的测试用例和技术方案。\n\n测试用例（${testCases.cases.length} 条，文档 ${testCases.file}）：${JSON.stringify(testCases)}\n\n技术方案（文档 ${techPlan.file}）：${JSON.stringify(techPlan)}`,
 );
@@ -933,7 +1029,7 @@ for (let round = 1; round <= 5; round++) {
   }
 }
 if (!devChecksOk) {
-  const remedy = await hole<Remedy>("开发后的检查始终没有通过怎么办", `开发工程师修了 5 轮，快速检查仍然没有通过：\n\n${devFailures.join("\n\n")}`);
+  let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("开发后的检查始终没有通过怎么办", `开发工程师修了 5 轮，快速检查仍然没有通过：\n\n${devFailures.join("\n\n")}`);
   if (!remedy.proceed) {
     return await finish(`开发后的检查始终没有通过，已按要求停止：${remedy.note}`);
   }
@@ -1065,7 +1161,7 @@ for (let round = 1; round <= 3; round++) {
   }
 }
 if (!regressionOk) {
-  const remedy = await hole<Remedy>("回归测试没有通过怎么办", `回归测试修了 3 轮仍然没有通过：\n\n${regressionFailures.join("\n\n")}`);
+  let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("回归测试没有通过怎么办", `回归测试修了 3 轮仍然没有通过：\n\n${regressionFailures.join("\n\n")}`);
   if (!remedy.proceed) {
     return await finish(`回归测试没有通过，已按要求停止：${remedy.note}`);
   }
@@ -1135,16 +1231,16 @@ for (let attempt = 1; attempt <= 3 && !committed; attempt++) {
   }
 }
 if (!committed) {
-  const remedy = await hole<Remedy>("提交没有成功怎么办", `提交分支 ${branch} 上的改动没有成功。命令输出：\n${commitError}`);
+  let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("提交没有成功怎么办", `提交分支 ${branch} 上的改动没有成功。命令输出：\n${commitError}`);
   if (!remedy.proceed) {
     return await finish(`提交没有成功，已按要求停止：${remedy.note}`);
   }
   incidents.push(`提交遇到问题：${remedy.note}`);
 }
 
-const pushed = await world.run("git", ["-C", dir, "push", "-u", "origin", branch], { timeoutMs: 600_000 });
+const pushed = await gitNet("push", branch, { timeoutMs: 600_000 });
 if (pushed.exitCode !== 0) {
-  const remedy = await hole<Remedy>("推送分支失败怎么办", `推送 ${branch} 到 origin 失败：\n${tailOf(pushed, 1500)}`);
+  let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("推送分支失败怎么办", `推送 ${branch} 到 origin 失败：\n${tailOf(pushed, 1500)}`);
   if (!remedy.proceed) {
     return await finish(`推送分支失败，已按要求停止：${remedy.note}`);
   }
@@ -1163,7 +1259,7 @@ const prFailed = profile.gitFlow === "issue-flow"
 
 prUrl = firstUrl((await world.run("gh", ["pr", "list", "--repo", ghRepo, "--head", branch, "--state", "open", "--json", "url"])).stdout);
 if (prUrl === "") {
-  const remedy = await hole<Remedy>("创建 PR 没有成功怎么办", `没有找到分支 ${branch} 对应的 PR。命令输出：\n${tailOf(prFailed, 2000)}`);
+  let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("创建 PR 没有成功怎么办", `没有找到分支 ${branch} 对应的 PR。命令输出：\n${tailOf(prFailed, 2000)}`);
   if (!remedy.proceed) {
     return await finish(`创建 PR 没有成功，已按要求停止：${remedy.note}`);
   }
@@ -1205,7 +1301,7 @@ for (let round = 1; round <= 3; round++) {
   if (prInfo.mergeable !== "CONFLICTING") break;
 
   log(`PR 与 main 有冲突，第 ${round} 轮处理`);
-  await world.run("git", ["-C", dir, "fetch", "origin", "main"]);
+  await gitNet("fetch", "main");
   // 有冲突时 git merge 以非零退出码结束并留下冲突标记，这是预期的。
   await world.run("git", ["-C", dir, "merge", "origin/main"]);
   await merger.ask<DevResult>(`仓库目录 ${dir}，当前分支 ${branch}。刚刚执行了 git merge origin/main，存在冲突。\n\n请逐个解决冲突：保留双方改动的意图，不要为了让冲突消失而丢弃任何一方的代码。解决后对解决的文件执行 git add <文件>，再用 git commit 完成合并提交（使用默认的合并说明）。不要 push。如果某个冲突你无法安全解决，直接说明是哪个文件、为什么。`);
@@ -1226,7 +1322,7 @@ for (let round = 1; round <= 3; round++) {
     for (const script of profile.strongScripts) {
       const result = await npmScript(npmCli, dir, script, 3_600_000);
       if (result.exitCode !== 0) {
-        const remedy = await hole<Remedy>("解决冲突后回归没有通过怎么办", `与 main 合并并解决冲突后，npm run ${script} 仍然没有通过：\n${tailOf(result, 4000)}`);
+        let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("解决冲突后回归没有通过怎么办", `与 main 合并并解决冲突后，npm run ${script} 仍然没有通过：\n${tailOf(result, 4000)}`);
         if (!remedy.proceed) {
           return await finish(`解决冲突后回归没有通过，已按要求停止：${remedy.note}`);
         }
@@ -1237,20 +1333,20 @@ for (let round = 1; round <= 3; round++) {
   } else {
     verified.push(`解决合并冲突后回归通过：${afterMergePassed.join("、")}`);
   }
-  const pushedMerge = await world.run("git", ["-C", dir, "push"], { timeoutMs: 600_000 });
+  const pushedMerge = await gitNet("push", undefined, { timeoutMs: 600_000 });
   if (pushedMerge.exitCode !== 0) {
     return await finish(`推送合并结果失败：${tailOf(pushedMerge, 1000)}`);
   }
   incidents.push(`第 ${round} 轮处理了与 main 的合并冲突`);
 }
 if (prInfo.mergeable !== "MERGEABLE") {
-  const remedy = await hole<Remedy>("PR 无法合并怎么办", `PR ${prUrl} 的可合并状态是 ${prInfo.mergeable}（${prInfo.mergeStateStatus}），不是可以合并的状态。`);
+  let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("PR 无法合并怎么办", `PR ${prUrl} 的可合并状态是 ${prInfo.mergeable}（${prInfo.mergeStateStatus}），不是可以合并的状态。`);
   if (!remedy.proceed) {
     return await finish(`PR 无法合并，已按要求停止：${remedy.note}`);
   }
 }
 
-const mergeGate = await hole<GateDecision>(
+let mergeGate: GateDecision = AUTO_APPROVED; if (!unattended) mergeGate = await hole<GateDecision>(
   "确认合并",
   `请用户确认合并 PR ${prUrl}（Issue #${issueNumber}，分支 ${branch}）。已通过的检查：${verified.join("；")}。合并方式：squash，并删除分支。`,
 );
@@ -1264,7 +1360,7 @@ const mergeRun = profile.gitFlow === "issue-flow"
   : await world.run("gh", ["pr", "merge", String(prInfo.number), "--repo", ghRepo, "--squash", "--delete-branch", "--match-head-commit", prInfo.headRefOid], { timeoutMs: 900_000 });
 const mergedState = JSON.parse((await world.run("gh", ["pr", "view", prUrl, "--repo", ghRepo, "--json", PR_FIELDS])).stdout) as PrInfo;
 if (mergeRun.exitCode !== 0 || mergedState.state !== "MERGED") {
-  const remedy = await hole<Remedy>("合并没有成功怎么办", `合并 PR ${prUrl} 没有成功（当前状态 ${mergedState.state}）。命令输出：\n${tailOf(mergeRun, 1500)}`);
+  let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("合并没有成功怎么办", `合并 PR ${prUrl} 没有成功（当前状态 ${mergedState.state}）。命令输出：\n${tailOf(mergeRun, 1500)}`);
   if (!remedy.proceed) {
     return await finish(`合并没有成功，已按要求停止：${remedy.note}`);
   }
@@ -1281,9 +1377,9 @@ phase("合并后复测");
 setStage("合并后复测", "进行中", "");
 
 const backToMain = await world.run("git", ["-C", dir, "switch", "main"]);
-const pulledMain = backToMain.exitCode === 0 ? await world.run("git", ["-C", dir, "pull", "--ff-only", "origin", "main"]) : backToMain;
+const pulledMain = backToMain.exitCode === 0 ? await gitNet("pull", "main") : backToMain;
 if (pulledMain.exitCode !== 0) {
-  const remedy = await hole<Remedy>("合并后本地 main 无法快进怎么办", `合并后把本地 main 更新到 origin/main 失败：\n${tailOf(pulledMain, 1500)}\n\n流程不会自动 reset 或丢弃本地提交。`);
+  let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("合并后本地 main 无法快进怎么办", `合并后把本地 main 更新到 origin/main 失败：\n${tailOf(pulledMain, 1500)}\n\n流程不会自动 reset 或丢弃本地提交。`);
   if (!remedy.proceed) {
     return await finish(`合并后本地 main 无法更新，已按要求停止：${remedy.note}`);
   }
@@ -1307,7 +1403,7 @@ if (retestNeeded) {
     }
   }
   if (retestFailures.length > 0) {
-    const remedy = await hole<Remedy>("合并后的复测没有通过怎么办", `合并到 main 后这些检查没有通过：\n\n${retestFailures.join("\n\n")}`);
+    let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("合并后的复测没有通过怎么办", `合并到 main 后这些检查没有通过：\n\n${retestFailures.join("\n\n")}`);
     if (!remedy.proceed) {
       return await finish(`合并后的复测没有通过，已按要求停止：${remedy.note}`);
     }
@@ -1361,10 +1457,10 @@ if (compareVersions(pkgInfo.version, marketBefore) > 0) {
     ? await world.run("git", ["-C", dir, "commit", "-m", releasePlan.commitSubject, "-m", `Refs #${issueNumber}`])
     : stagedRelease;
   const pushedRelease = committedRelease.exitCode === 0
-    ? await world.run("git", ["-C", dir, "push", "-u", "origin", releasePlan.branch], { timeoutMs: 600_000 })
+    ? await gitNet("push", releasePlan.branch, { timeoutMs: 600_000 })
     : committedRelease;
   if (pushedRelease.exitCode !== 0) {
-    const remedy = await hole<Remedy>("发版准备没有完成怎么办", `提交或推送发版分支 ${releasePlan.branch} 没有成功：\n${tailOf(pushedRelease, 1500)}`);
+    let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("发版准备没有完成怎么办", `提交或推送发版分支 ${releasePlan.branch} 没有成功：\n${tailOf(pushedRelease, 1500)}`);
     if (!remedy.proceed) {
       return await finish(`发版准备没有完成，已按要求停止：${remedy.note}`);
     }
@@ -1372,7 +1468,7 @@ if (compareVersions(pkgInfo.version, marketBefore) > 0) {
   const releasePr = await world.run("gh", ["pr", "create", "--repo", ghRepo, "--base", "main", "--head", releasePlan.branch, "--title", releasePlan.commitSubject, "--body", `发版 ${newVersion}。\n\nRefs #${issueNumber}`], { timeoutMs: 600_000 });
   releasePrUrl = firstUrl((await world.run("gh", ["pr", "list", "--repo", ghRepo, "--head", releasePlan.branch, "--state", "open", "--json", "url"])).stdout);
   if (releasePrUrl === "") {
-    const remedy = await hole<Remedy>("发版 PR 没有建成怎么办", `没有找到发版分支 ${releasePlan.branch} 对应的 PR。命令输出：\n${tailOf(releasePr, 1500)}`);
+    let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("发版 PR 没有建成怎么办", `没有找到发版分支 ${releasePlan.branch} 对应的 PR。命令输出：\n${tailOf(releasePr, 1500)}`);
     if (!remedy.proceed) {
       return await finish(`发版 PR 没有建成，已按要求停止：${remedy.note}`);
     }
@@ -1402,7 +1498,7 @@ let auditWarnings: string[] = [];
 for (let attempt = 1; attempt <= 3; attempt++) {
   const packaged = await npmScript(npmCli, dir, profile.packageScript, 1_800_000);
   if (packaged.exitCode !== 0) {
-    const remedy = await hole<Remedy>("打包没有成功怎么办", `第 ${attempt} 次尝试：在 ${dir} 执行 npm run ${profile.packageScript} 没有成功：\n${tailOf(packaged, 3000)}`);
+    let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("打包没有成功怎么办", `第 ${attempt} 次尝试：在 ${dir} 执行 npm run ${profile.packageScript} 没有成功：\n${tailOf(packaged, 3000)}`);
     if (!remedy.proceed) {
       return await finish(`打包没有成功，已按要求停止：${remedy.note}`);
     }
@@ -1416,7 +1512,7 @@ for (let attempt = 1; attempt <= 3; attempt++) {
   const vsixInDir = vsixCandidates.filter((path) => profile.vsixDir === "." ? path.indexOf("/") < 0 : path.startsWith(`${profile.vsixDir}/`));
   const vsixRelative = vsixInDir.length > 0 ? vsixInDir[vsixInDir.length - 1] : vsixCandidates.length > 0 ? vsixCandidates[vsixCandidates.length - 1] : "";
   if (vsixRelative === "") {
-    const remedy = await hole<Remedy>("找不到打好的安装包怎么办", `打包命令执行成功，但在 ${dir}/${profile.vsixDir} 下没有找到文件名包含 ${newVersion} 的 vsix。`);
+    let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("找不到打好的安装包怎么办", `打包命令执行成功，但在 ${dir}/${profile.vsixDir} 下没有找到文件名包含 ${newVersion} 的 vsix。`);
     if (!remedy.proceed) {
       return await finish(`找不到版本 ${newVersion} 的 vsix，已按要求停止：${remedy.note}`);
     }
@@ -1437,7 +1533,7 @@ for (let attempt = 1; attempt <= 3; attempt++) {
   auditWarnings = profile.packageWarn.flatMap((prefix) => entries.filter((entry) => entry.toLowerCase().startsWith(prefix.toLowerCase())));
   if (auditProblems.length === 0) break;
   log(`打包审计发现 ${auditProblems.length} 个问题，第 ${attempt} 次尝试`);
-  const remedy = await hole<Remedy>("打包审计没有通过怎么办", `版本 ${newVersion} 的安装包 ${vsixPath} 审计发现 ${auditProblems.length} 个问题：\n\n${auditProblems.join("\n")}`);
+  let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("打包审计没有通过怎么办", `版本 ${newVersion} 的安装包 ${vsixPath} 审计发现 ${auditProblems.length} 个问题：\n\n${auditProblems.join("\n")}`);
   if (!remedy.proceed) {
     return await finish(`打包审计没有通过，已按要求停止：${remedy.note}`);
   }
@@ -1455,7 +1551,7 @@ for (const entry of auditWarnings) {
   report({ id: `安装包#${findings.length}`, where: vsixPath, severity: "low", what: note, status: "已确认" }, "findings");
 }
 
-const releaseGate = await hole<GateDecision>(
+let releaseGate: GateDecision = AUTO_APPROVED; if (!unattended) releaseGate = await hole<GateDecision>(
   "确认发版",
   `请用户确认发布 ${profile.extensionId} ${newVersion}（市场当前 ${marketBefore}）。\n\n发版说明：${releaseNotes}\n\n安装包：${vsixPath}\n\n发布动作：${releasePrUrl === "" ? "无需发版 PR；" : `合并发版 PR ${releasePrUrl}；`}然后创建 GitHub Release v${newVersion}，并通过可信发布工作流发布到插件市场。`,
 );
@@ -1468,15 +1564,15 @@ if (releasePrUrl !== "") {
   const releaseInfo = JSON.parse((await world.run("gh", ["pr", "view", releasePrUrl, "--repo", ghRepo, "--json", PR_FIELDS])).stdout) as PrInfo;
   const mergedRelease = await world.run("gh", ["pr", "merge", String(releaseInfo.number), "--repo", ghRepo, "--squash", "--delete-branch", "--match-head-commit", releaseInfo.headRefOid], { timeoutMs: 900_000 });
   if (mergedRelease.exitCode !== 0) {
-    const remedy = await hole<Remedy>("发版 PR 合并没有成功怎么办", `合并发版 PR ${releasePrUrl} 没有成功：\n${tailOf(mergedRelease, 1500)}`);
+    let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("发版 PR 合并没有成功怎么办", `合并发版 PR ${releasePrUrl} 没有成功：\n${tailOf(mergedRelease, 1500)}`);
     if (!remedy.proceed) {
       return await finish(`发版 PR 合并没有成功，已按要求停止：${remedy.note}`);
     }
   }
   const backMain = await world.run("git", ["-C", dir, "switch", "main"]);
-  const pullMain = backMain.exitCode === 0 ? await world.run("git", ["-C", dir, "pull", "--ff-only", "origin", "main"]) : backMain;
+  const pullMain = backMain.exitCode === 0 ? await gitNet("pull", "main") : backMain;
   if (pullMain.exitCode !== 0) {
-    const remedy = await hole<Remedy>("发版后本地 main 无法快进怎么办", `发版 PR 合并后更新本地 main 失败：\n${tailOf(pullMain, 1500)}`);
+    let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("发版后本地 main 无法快进怎么办", `发版 PR 合并后更新本地 main 失败：\n${tailOf(pullMain, 1500)}`);
     if (!remedy.proceed) {
       return await finish(`发版后本地 main 无法更新，已按要求停止：${remedy.note}`);
     }
@@ -1491,7 +1587,7 @@ if (releaseCreate.exitCode !== 0) {
   // Release 已存在时，只更新安装包。
   const upload = await world.run("gh", ["release", "upload", releaseTag, vsixPath, "--repo", ghRepo, "--clobber"], { timeoutMs: 900_000 });
   if (upload.exitCode !== 0) {
-    const remedy = await hole<Remedy>("上传安装包没有成功怎么办", `创建 Release ${releaseTag} 和上传 vsix 都没有成功：\n${tailOf(releaseCreate, 1000)}\n${tailOf(upload, 1000)}`);
+    let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("上传安装包没有成功怎么办", `创建 Release ${releaseTag} 和上传 vsix 都没有成功：\n${tailOf(releaseCreate, 1000)}\n${tailOf(upload, 1000)}`);
     if (!remedy.proceed) {
       return await finish(`上传安装包没有成功，已按要求停止：${remedy.note}`);
     }
@@ -1499,7 +1595,7 @@ if (releaseCreate.exitCode !== 0) {
 }
 const dispatched = await world.run("gh", ["workflow", "run", "publish.yml", "--repo", ghRepo, "--ref", "main", "-f", `tag=${releaseTag}`], { timeoutMs: 600_000 });
 if (dispatched.exitCode !== 0) {
-  const remedy = await hole<Remedy>("触发发布工作流没有成功怎么办", `触发 ${ghRepo} 的 publish.yml 失败：\n${tailOf(dispatched, 1500)}`);
+  let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("触发发布工作流没有成功怎么办", `触发 ${ghRepo} 的 publish.yml 失败：\n${tailOf(dispatched, 1500)}`);
   if (!remedy.proceed) {
     return await finish(`触发发布工作流没有成功，已按要求停止：${remedy.note}`);
   }
@@ -1512,7 +1608,7 @@ for (let attempt = 1; attempt <= 10 && runId === ""; attempt++) {
   if (candidate !== "" && candidate !== runIdBefore) runId = candidate;
 }
 if (runId === "") {
-  const remedy = await hole<Remedy>("找不到发布任务怎么办", `已触发 ${ghRepo} 的 publish.yml，但没有找到新的运行记录。`);
+  let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("找不到发布任务怎么办", `已触发 ${ghRepo} 的 publish.yml，但没有找到新的运行记录。`);
   if (!remedy.proceed) {
     return await finish(`找不到发布任务，已按要求停止：${remedy.note}`);
   }
@@ -1520,7 +1616,7 @@ if (runId === "") {
 if (runId !== "") {
   const watched = await world.run("gh", ["run", "watch", runId, "--repo", ghRepo, "--exit-status", "--interval", "10"], { timeoutMs: 3_600_000, output: { tail: 8000 } });
   if (watched.exitCode !== 0) {
-    const remedy = await hole<Remedy>("发布没有成功怎么办", `${ghRepo} 的发布任务 https://github.com/${ghRepo}/actions/runs/${runId} 没有成功：\n${tailOf(watched, 3000)}`);
+    let remedy: Remedy = AUTO_STOPPED; if (!unattended) remedy = await hole<Remedy>("发布没有成功怎么办", `${ghRepo} 的发布任务 https://github.com/${ghRepo}/actions/runs/${runId} 没有成功：\n${tailOf(watched, 3000)}`);
     if (!remedy.proceed) {
       return await finish(`发布没有成功，已按要求停止：${remedy.note}`);
     }

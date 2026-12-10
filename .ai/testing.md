@@ -33,7 +33,7 @@ npm run compile   # 所有测试直接 require out/ 编译产物，必须先编�
   run_all 单进程共享 vscode_mock 缓存：**构造 TreeViewManager 的套件**（需要
   createTreeView/命令捕获）须先 `delete require.cache` 掉 out/treeView 再以
   自身 mock 重新 require（见 outline_filter/copy_name_test 头部注释）。
-- `tests/regression/`：14 个可独立运行的脚本（`node tests/regression/<name>.js`），
+- `tests/regression/`：15 个可独立运行的脚本（`node tests/regression/<name>.js`），
   `run_all.js` 依次 spawn 聚合退出码。`parser_test.js` 使用 expected/ golden 文件
   （12 组 JSON 对比）。**不要运行 generate_*.js**（生成确定性 fixture，勿覆盖）。
   构造扩展实例的套件（refresh_focus / activation_auto_parse）vscode mock 须含
@@ -41,8 +41,8 @@ npm run compile   # 所有测试直接 require out/ 编译产物，必须先编�
   visibleTextEditors/activeColorTheme/onDidRename·Delete·Open/workspaceState），
   且事件注册走 chainListener 链式（书签管理器与主类订阅同一事件，单槽会覆盖）、
   mock 编辑器带 setDecorations、EventEmitter.event 为绑定箭头函数（v1.17.0）。
-- `tests/corpus/`：33 个 PL/SQL 文件（7 类对象 × simple/complex/long/long+complex，
-  long ≥10k 行）。19 个手写（文件头注释写明期望大纲）、14 个由 `generate-long.js`
+- `tests/corpus/`：35 个 PL/SQL 文件（7 类对象 × simple/complex/long/long+complex，
+  long ≥10k 行）。21 个手写（文件头注释写明期望大纲）、14 个由 `generate-long.js`
   确定性生成（勿手编）。详见其 README（含文件矩阵与行格式约束）。
 - `tests/e2e/`：`*.e2e.test.js` 是启动器（下载/复用 `.vscode-test/` 的 VS Code），
   `*.inVS.test.js` 在宿主内运行（新宿主无 mocha 全局，用 `module.exports.run()`）。

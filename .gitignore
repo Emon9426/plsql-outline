@@ -16,7 +16,7 @@ out/
 .env
 .env.local
 
-# ZCode session artifacts（会话产物不入库，只保留可复用的工作流定义）
+# ZCode 会话产物不入库，只保留可复用的工作流定义
 .zcode/*
 !.zcode/workflows/
 

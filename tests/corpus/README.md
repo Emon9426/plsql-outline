@@ -94,7 +94,7 @@ node tests/corpus/generate-long.js
 
 `render-validate.js` 检查"VS Code 大纲真实显示"：每文件经 PLSQLOutlineProvider 全树渲染
 不得抛异常、根标签正确、必现标签（嵌套子程序名/Sub Program/Declaration/Exception）存在、
-被注释掉的代码（legacy_*）不得出现；当前基线 **33/33 全通过**。
+被注释掉的代码（legacy_*）不得出现；当前基线 **35/35 全通过**。
 
 `zcodetest_smoke.e2e.js` 在真实 VS Code 宿主内验证（@vscode/test-electron，--disable-extensions）：
 ① 语言关联（.fnc/.prc/.pks/.pkb/.trg → plsql，.sql → sql）；② `plsqlOutline.parseCurrentFile`
